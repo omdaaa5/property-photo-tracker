@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Property Photo Tracker</title>
+<style>
+:root { font: 16px system-ui; color: #152e27; background: #f1f5f1; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1180px; padding: clamp(15px,4vw,48px); margin: auto; }
+header, .toolbar, footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+h1 { margin: 0; font-size: clamp(27px,5vw,47px); letter-spacing: -.05em; }
+h2 { font-size: 19px; margin: 0; }
+p, small { color: #49655d; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit,minmax(135px,1fr)); gap: 12px; margin: 24px 0; }
+.stat, section.queue { border: 1px solid #d6e2dc; border-radius: 14px; background: white; }
+.stat { padding: 15px; font-size: 14px; }
+.stat strong { display: block; font-size: 28px; margin-top: 5px; }
+.toolbar { padding: 14px; }
+.toolbar h2 { margin-right: auto; }
+.scroller { overflow: auto; }
+table { width: 100%; text-align: left; border-collapse: collapse; min-width: 680px; }
+th, td { border-top: 1px solid #e1e9e4; padding: 12px 14px; font-size: 14px; vertical-align: top; overflow-wrap: anywhere; }
+th { background: #f7faf8; }
+small { display: block; }
+a { color: #006553; }
+.files a { display: inline-block; margin-right: 9px; }
+button, input, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #a6b9b1; border-radius: 8px; }
+button { cursor: pointer; background: #066553; border-color: #066553; color: white; font-weight: 650; }
+button.secondary { color: #164539; background: white; border-color: #a6b9b1; }
+:focus-visible { outline: 3px solid #2386af; outline-offset: 2px; }
+.late, #error { color: #a12922; font-weight: 650; }
+#empty { margin: 15px; }
+dialog { width: min(570px,94vw); border: 1px solid #a6b9b1; border-radius: 13px; padding: 20px; }
+dialog::backdrop { background: #102a2480; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(210px,1fr)); gap: 12px; margin-top: 15px; }
+label { display: grid; gap: 4px; }
+.wide { grid-column: 1/-1; }
+footer { justify-content: flex-end; }
+</style>
+</head>
+<body>
+<main>
+  <header><div><h1>Property Photo Tracker</h1><p>Track edits, reshoots, and delivery deadlines.</p></div><button id="add" type="button">+ Add listing</button></header>
+  <section class="stats" id="stats" aria-label="Production summary"></section>
+  <section class="queue" aria-labelledby="listings-title">
+    <div class="toolbar">
+      <h2 id="listings-title">Listings</h2>
+      <input id="search" type="search" aria-label="Search listings" placeholder="Search listings">
+      <select id="filter" aria-label="Filter by status"><option value="">All statuses</option></select>
+    </div>
+    <div class="scroller"><table><thead><tr><th>Listing</th><th>Status</th><th>Delivery due</th><th>Folders</th><th>Notes</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <p id="empty" hidden>No listings match your filters.</p>
+  </section>
+  <p>The starter listings are fictional. Changes are saved in this browser.</p>
+  <p id="notice" role="status"></p>
+</main>
+<dialog id="editor" aria-labelledby="editor-title">
+  <form id="form">
+    <h2 id="editor-title">Add listing</h2>
+    <div class="fields">
+      <label>Listing ID <input name="reference" required maxlength="50"></label>
+      <label>Property name <input name="title" required maxlength="100"></label>
+      <label>Status <select name="status"></select></label>
+      <label>Raw photos received <input type="datetime-local" name="receivedAt"></label>
+      <label>Raw folder URL <input type="url" name="rawUrl" placeholder="https://"></label>
+      <label>Delivery folder URL <input type="url" name="deliveryUrl" placeholder="https://"></label>
+      <label class="wide">Quality notes / missing shots <textarea name="notes" maxlength="500" rows="3"></textarea></label>
+    </div>
+    <p id="error" role="alert"></p>
+    <footer><button id="cancel" type="button" class="secondary">Cancel</button><button>Save listing</button></footer>
+  </form>
+</dialog>
+<script>
+'use strict';
+const key = 'property-photo-tracker-v1';
+const hour = 3600000;
+const statuses = ['Waiting for raws', 'Editing', 'Reshoot', 'Ready'];
+const fieldNames = ['id', 'reference', 'title', 'status', 'receivedAt', 'rawUrl', 'deliveryUrl', 'notes'];
+const $ = id => document.getElementById(id);
+const editor = $('editor');
+const form = $('form');
+const formatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+let editingId;
+let storageAvailable = true;
+
+function timeInput(timestamp) {
+  const offset = new Date(timestamp).getTimezoneOffset() * 60000;
+  return new Date(timestamp - offset).toISOString().slice(0, 16);
+}
+
+function sampleListings() {
+  const samples = [
+    ['Garden townhouse', 'Waiting for raws', null, 'Waiting for raw folder link.'],
+    ['Canal apartment', 'Editing', 6, 'Check window reflections and verticals.'],
+    ['Palm villa', 'Reshoot', 28, 'Request a wide living room angle and bathroom brackets.'],
+    ['City studio', 'Ready', 18, 'Final images delivered.']
+  ];
+  return samples.map(([title, status, hoursAgo, notes], index) => ({
+    id: 'sample-' + index, reference: 'DEMO-10' + (index + 1), title, status, notes,
+    receivedAt: hoursAgo === null ? '' : timeInput(Date.now() - hoursAgo * hour), rawUrl: '', deliveryUrl: ''
+  }));
+}
+
+function load() {
+  try {
+    const saved = localStorage.getItem(key);
+    if (saved === null) return sampleListings();
+    const data = JSON.parse(saved);
+    if (!Array.isArray(data) || data.some(item => !item || !statuses.includes(item.status) ||
+      !fieldNames.every(field => typeof item[field] === 'string'))) throw new Error('Invalid saved data');
+    return data;
+  } catch {
+    storageAvailable = false;
+    $('notice').textContent = 'Browser storage could not be read. Changes will last for this session.';
+    return sampleListings();
+  }
+}
+
+let listings = load();
+function el(tag, text, parent) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function folderUrl(value) {
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
+  } catch { return ''; }
+}
+
+function deadline(listing) {
+  const timestamp = Date.parse(listing.receivedAt);
+  return Number.isFinite(timestamp) ? timestamp + 24 * hour : null;
+}
+
+function overdue(listing, now) {
+  const due = deadline(listing);
+  return listing.status !== 'Ready' && due !== null && due <= now;
+}
+
+function openEditor(listing) {
+  form.reset();
+  editingId = listing?.id;
+  $('editor-title').textContent = listing ? 'Edit listing' : 'Add listing';
+  $('error').textContent = '';
+  if (listing) {
+    for (const input of form.elements) {
+      if (input.name) input.value = listing[input.name];
+    }
+  }
+  editor.showModal();
+}
+
+function renderRow(listing, now) {
+  const row = el('tr', '', $('rows'));
+  const property = el('td', '', row);
+  el('strong', listing.title, property);
+  el('small', listing.reference, property);
+  el('td', listing.status, row);
+  const due = deadline(listing);
+  const delivery = el('td', due === null ? 'Awaiting timestamp' : formatter.format(due), row);
+  if (overdue(listing, now)) el('small', 'Overdue', delivery).className = 'late';
+  const files = el('td', '', row);
+  files.className = 'files';
+  for (const [label, value] of [['Raw', listing.rawUrl], ['Delivery', listing.deliveryUrl]]) {
+    const url = folderUrl(value);
+    if (!url) continue;
+    const link = el('a', label, files);
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  if (!files.firstChild) files.textContent = '—';
+  el('td', listing.notes || '—', row);
+  const edit = el('button', 'Edit', el('td', '', row));
+  edit.type = 'button';
+  edit.className = 'secondary';
+  edit.setAttribute('aria-label', 'Edit ' + listing.reference);
+  edit.addEventListener('click', () => openEditor(listing));
+}
+
+function render() {
+  const now = Date.now();
+  const summary = $('stats');
+  summary.replaceChildren();
+  for (const status of [...statuses, 'Overdue']) {
+    const count = status === 'Overdue' ? listings.filter(item => overdue(item, now)).length :
+      listings.filter(item => item.status === status).length;
+    el('strong', String(count), el('article', status, summary)).parentElement.className = 'stat';
+  }
+  const query = $('search').value.trim().toLowerCase();
+  const status = $('filter').value;
+  const matches = listings.filter(item => (!status || item.status === status) &&
+    [item.title, item.reference, item.notes].some(value => value.toLowerCase().includes(query)));
+  $('rows').replaceChildren();
+  for (const item of matches) renderRow(item, now);
+  $('empty').hidden = matches.length > 0;
+}
+
+function save(event) {
+  event.preventDefault();
+  const values = Object.fromEntries(Array.from(new FormData(form), ([name, value]) => [name, value.trim()]));
+  let error = '';
+  if (!values.reference || !values.title) error = 'Enter a listing ID and property name.';
+  else if (listings.some(item => item.id !== editingId && item.reference.toLowerCase() === values.reference.toLowerCase())) {
+    error = 'That listing ID is already in use.';
+  } else if ([values.rawUrl, values.deliveryUrl].some(value => value && !folderUrl(value))) {
+    error = 'Folder URLs must start with https:// or http://.';
+  }
+  $('error').textContent = error;
+  if (error) return;
+  const record = { ...values, id: editingId ?? crypto.randomUUID() };
+  listings = editingId ? listings.map(item => item.id === editingId ? record : item) : [...listings, record];
+  try {
+    if (!storageAvailable) throw new Error('Storage unavailable');
+    localStorage.setItem(key, JSON.stringify(listings));
+    $('notice').textContent = 'Saved ' + record.reference + '.';
+  } catch {
+    $('notice').textContent = 'Browser storage is unavailable. Changes will last for this session.';
+  }
+  editor.close();
+  render();
+}
+
+for (const status of statuses) {
+  el('option', status, $('filter'));
+  el('option', status, form.elements.namedItem('status'));
+}
+$('add').addEventListener('click', () => openEditor());
+$('cancel').addEventListener('click', () => editor.close());
+$('search').addEventListener('input', render);
+$('filter').addEventListener('change', render);
+form.addEventListener('submit', save);
+render();
+</script>
+</body>
+</html>
